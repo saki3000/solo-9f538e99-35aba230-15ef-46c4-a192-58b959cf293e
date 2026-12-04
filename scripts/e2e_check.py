@@ -6,12 +6,14 @@
   core       同组上报交错并发 + 传到一半断开（题目要求的两个情形）
   quota      小额度下：慢传半途占位 → 另一服务先入档 → 慢传途中被退回 → 取走后恢复
   seedcheck  校验两个内置服务的种子样例已归档且可下载、哈希一致
+  handoff    换机交接：旧机导出清单 → 新机导入接续 → 判重/抢先入账/重导幂等（需 --base 与 --base2）
   all        core + seedcheck
 
 示例：
   python scripts/e2e_check.py wait  --base http://127.0.0.1:8000
   python scripts/e2e_check.py core  --base http://127.0.0.1:8000
   python scripts/e2e_check.py quota --base http://127.0.0.1:8012
+  python scripts/e2e_check.py handoff --base http://127.0.0.1:8013 --base2 http://127.0.0.1:8014
 """
 from __future__ import annotations
 
@@ -377,10 +379,155 @@ def mode_seedcheck(base: str) -> int:
     return checks.summary()
 
 
+# ----------------------------------------------------------------- handoff
+def upload_and_archive(base: str, service: str, build: str, data: bytes,
+                       chunk_size: int = CHUNK) -> str:
+    uid = init_upload(base, service, build, data, chunk_size)
+    send_all(base, uid, data, chunk_size)
+    st, _, comp = complete(base, uid)
+    if st != 200 or comp.get("result") != "archived":
+        raise RuntimeError(f"归档失败 {service}/{build}: {st} {comp}")
+    return uid
+
+
+def mode_handoff(base_old: str, base_new: str) -> int:
+    checks = Checks("换机交接：导出 → 导入接续 → 判重 / 抢先入账 / 重导幂等")
+    ts = int(time.time())
+    g1 = ("pay-gateway", f"ho-a-{ts}")
+    g2 = ("auth-core", f"ho-b-{ts}")
+    g3 = ("pay-gateway", f"ho-keep-{ts}")  # 归档但不取走：不应出现在清单
+
+    # ---- 旧机：g1/g2 归档并取走；g3 归档不取走 ----
+    data1, data2, data3 = blob(40_000, 7101), blob(48_000, 7202), blob(24_000, 7303)
+    uid1 = upload_and_archive(base_old, *g1, data1)
+    uid2 = upload_and_archive(base_old, *g2, data2)
+    upload_and_archive(base_old, *g3, data3)
+    for uid in (uid1, uid2):
+        st, _, pk = request(base_old, "POST", f"/api/dumps/{uid}/pickup")
+        assert st == 200, pk
+    q_old = get_quota(base_old)
+    checks.expect(q_old["stored_bytes"] == len(data3),
+                  "旧机取走后只剩未取走的 g3 占实存", f"stored={q_old['stored_bytes']}")
+
+    # ---- 旧机导出清单：只含已取走的 g1/g2，字段齐全 ----
+    st, _, manifest = request(base_old, "GET", "/api/handoff/export")
+    entries = manifest.get("entries", []) if st == 200 else []
+    keys = {(e["service"], e["build"]) for e in entries}
+    checks.expect(st == 200 and keys == {g1, g2},
+                  "导出清单恰好包含两个已取走首份（未取走的 g3 不在内）",
+                  f"status={st}, keys={keys}")
+    by_key = {(e["service"], e["build"]): e for e in entries}
+    ok_fields = all(
+        by_key[g]["size"] == len(d)
+        and by_key[g]["sha256"] == hashlib.sha256(d).hexdigest()
+        for g, d in ((g1, data1), (g2, data2))
+    ) if keys == {g1, g2} else False
+    checks.expect(ok_fields, "清单条目记录服务/构建号/原文件大小/SHA-256 且与旧机一致")
+
+    # ---- 新机导入：两组接续 ----
+    st, _, res = request(base_new, "POST", "/api/handoff/import", json_body=manifest)
+    continued = {(e["service"], e["build"]) for e in res.get("continued", [])} if st == 200 else set()
+    checks.expect(st == 200 and continued == {g1, g2} and not res.get("failed"),
+                  "新机导入：两组全部接续、无失败", f"status={st}, res={res}")
+
+    # ---- 新机：接续组显示已取走、不占容量、不提供下载 ----
+    q_new = get_quota(base_new)
+    checks.expect(q_new["stored_bytes"] == 0,
+                  "接续记录不占正文容量（实存=0）", f"stored={q_new['stored_bytes']}")
+    cont_id = None
+    for g in (g1, g2):
+        grp = find_group(base_new, *g)
+        ok = grp and grp["picked"] and grp["canonical"]["state"] == "continued"
+        checks.expect(bool(ok), f"新机 {g[0]}/{g[1]} 显示为已取走（continued）")
+        if g == g1 and grp:
+            cont_id = grp["canonical"]["id"]
+    if cont_id:
+        st, body = raw_download(base_new, cont_id)
+        checks.expect(st == 410, "接续记录不提供正文下载（410）", f"status={st}")
+
+    # ---- 后续上报照常核验判重：向接续组重报 → duplicate ----
+    retry_data = blob(40_000, 7701)
+    retry_uid = init_upload(base_new, *g1, retry_data, CHUNK)
+    send_all(base_new, retry_uid, retry_data, CHUNK)
+    st, _, comp = complete(base_new, retry_uid)
+    checks.expect(st == 200 and comp.get("result") == "duplicate",
+                  "旧机已交付的组在新机重报：核验通过但判重复",
+                  f"status={st}, result={comp.get('result') if comp else None}")
+    checks.expect(get_quota(base_new)["stored_bytes"] == 0, "判重后实存仍为 0")
+
+    # ---- 抢先入账（导入先）：在途上报未完成时导入同组条目 ----
+    g4 = ("pay-gateway", f"ho-race-import-{ts}")
+    data4 = blob(32_000, 7404)
+    uid4 = init_upload(base_new, *g4, data4, CHUNK)
+    send_all(base_new, uid4, data4, CHUNK)  # 分段到齐但不 complete
+    other4 = blob(32_000, 7405)
+    mini = {"format": "crash-dump-archive-handoff", "version": 1,
+            "entries": [{"service": g4[0], "build": g4[1], "size": len(other4),
+                         "sha256": hashlib.sha256(other4).hexdigest()}]}
+    st, _, res4 = request(base_new, "POST", "/api/handoff/import", json_body=mini)
+    st2, _, comp4 = complete(base_new, uid4)
+    grp4 = find_group(base_new, *g4)
+    checks.expect(bool(res4.get("continued")) and comp4.get("result") == "duplicate"
+                  and grp4 and grp4["canonical"]["state"] == "continued",
+                  "抢先入账：导入先入账 → 在途上报核验通过仍判重复，首份为接续记录",
+                  f"comp={comp4.get('result')}")
+
+    # ---- 抢先入账（上报先）：上报已归档后导入同组不同摘要条目 ----
+    g5 = ("auth-core", f"ho-race-upload-{ts}")
+    data5 = blob(32_000, 7505)
+    upload_and_archive(base_new, *g5, data5)
+    mini5 = {"format": "crash-dump-archive-handoff", "version": 1,
+             "entries": [{"service": g5[0], "build": g5[1], "size": len(data5),
+                          "sha256": hashlib.sha256(blob(32_000, 7506)).hexdigest()}]}
+    st, _, res5 = request(base_new, "POST", "/api/handoff/import", json_body=mini5)
+    grp5 = find_group(base_new, *g5)
+    checks.expect(bool(res5.get("conflicts")) and not res5.get("continued")
+                  and grp5 and grp5["canonical"]["state"] == "archived",
+                  "抢先入账：上报先入账 → 导入条目摘要不同记冲突、沿用本地首份",
+                  f"conflicts={len(res5.get('conflicts', []))}")
+    # 摘要相同 → 已存在幂等
+    mini5_same = {"entries": [{"service": g5[0], "build": g5[1], "size": len(data5),
+                               "sha256": hashlib.sha256(data5).hexdigest()}]}
+    st, _, res5b = request(base_new, "POST", "/api/handoff/import", json_body=mini5_same)
+    checks.expect(len(res5b.get("already", [])) == 1 and not res5b.get("continued"),
+                  "同摘要条目导入记“已存在”，不新增记录")
+
+    # ---- 重导同一清单：已接续条目不新增记录 ----
+    st, _, res_again = request(base_new, "POST", "/api/handoff/import", json_body=manifest)
+    checks.expect(len(res_again.get("already", [])) == 2
+                  and not res_again.get("continued") and not res_again.get("failed"),
+                  "重导同一清单：两条均记“已存在”，无新增",
+                  f"already={len(res_again.get('already', []))}")
+    grp1 = find_group(base_new, *g1)
+    checks.expect(grp1 and grp1["record_count"] == 2,
+                  "已接续组记录数不变（continued 1 + 重报判重 1）",
+                  f"record_count={grp1['record_count'] if grp1 else None}")
+
+    # ---- 格式有误整份退回 ----
+    before = len((request(base_new, "GET", "/api/archive")[2] or {}).get("groups", []))
+    st, _, bad_res = request(base_new, "POST", "/api/handoff/import",
+                             json_body={"entries": [{"service": "pay-gateway",
+                                                     "build": "ho-bad", "size": 1,
+                                                     "sha256": "not-hex"}]})
+    after = len((request(base_new, "GET", "/api/archive")[2] or {}).get("groups", []))
+    checks.expect(st == 400 and bad_res.get("error") == "manifest_invalid" and before == after,
+                  "清单格式有误整份退回（400，账本不变）", f"status={st}")
+
+    # ---- 链式：新机再导出仍含接续组 ----
+    st, _, manifest2 = request(base_new, "GET", "/api/handoff/export")
+    keys2 = {(e["service"], e["build"]) for e in manifest2.get("entries", [])}
+    checks.expect({g1, g2} <= keys2, "新机再导出包含接续组（支持链式换机）",
+                  f"keys={sorted(keys2)}")
+
+    return checks.summary()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="归档服务 HTTP 演练")
-    parser.add_argument("mode", choices=["wait", "core", "quota", "seedcheck", "all"])
+    parser.add_argument("mode", choices=["wait", "core", "quota", "seedcheck", "handoff", "all"])
     parser.add_argument("--base", default="http://127.0.0.1:8000")
+    parser.add_argument("--base2", default=None,
+                        help="第二台服务（handoff 模式的新机）基地址")
     parser.add_argument("--timeout", type=float, default=40.0)
     args = parser.parse_args()
 
@@ -392,6 +539,12 @@ def main() -> int:
         return mode_quota(args.base)
     if args.mode == "seedcheck":
         return mode_seedcheck(args.base)
+    if args.mode == "handoff":
+        if not args.base2:
+            print("handoff 模式需要 --base（旧机）与 --base2（新机）两个基地址",
+                  file=sys.stderr)
+            return 2
+        return mode_handoff(args.base, args.base2)
     rc = 0
     rc |= mode_core(args.base)
     rc |= mode_seedcheck(args.base)

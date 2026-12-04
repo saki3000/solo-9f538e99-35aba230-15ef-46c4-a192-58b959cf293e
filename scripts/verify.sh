@@ -3,7 +3,8 @@
 #   1) pytest 全量集成测试（Flask test client + 临时目录 + 小额度）
 #   2) 用 gunicorn 起真实服务（256MiB 额度 + 播种），跑 core / seedcheck 演练
 #   3) 用 100KB 小额度起第二个服务，跑 quota 优先级/中途退回演练
-#   4) 校验 docker-compose.yml 可被 YAML 解析（本机无 Docker 时仅此校验）
+#   4) 起两台独立数据目录的服务（旧机/新机），跑换机交接 handoff 演练
+#   5) 校验 docker-compose.yml 可被 YAML 解析（本机无 Docker 时仅此校验）
 #
 # 用法： bash scripts/verify.sh [PYTHON]
 #   PYTHON 可指定带 flask/pytest/gunicorn 的解释器；默认 python3
@@ -16,16 +17,26 @@ run_e2e() { "$PY" scripts/e2e_check.py "$@"; }
 WORK="$(mktemp -d /tmp/archive-verify-XXXXXX)"
 CORE_PORT=8011
 QUOTA_PORT=8012
+OLD_PORT=8013
+NEW_PORT=8014
 CORE_BASE="http://127.0.0.1:${CORE_PORT}"
 QUOTA_BASE="http://127.0.0.1:${QUOTA_PORT}"
+OLD_BASE="http://127.0.0.1:${OLD_PORT}"
+NEW_BASE="http://127.0.0.1:${NEW_PORT}"
 CORE_LOG="$WORK/core-gunicorn.log"
 QUOTA_LOG="$WORK/quota-gunicorn.log"
+OLD_LOG="$WORK/old-gunicorn.log"
+NEW_LOG="$WORK/new-gunicorn.log"
 CORE_PID=""
 QUOTA_PID=""
+OLD_PID=""
+NEW_PID=""
 
 cleanup() {
   [ -n "$CORE_PID" ] && kill "$CORE_PID" 2>/dev/null || true
   [ -n "$QUOTA_PID" ] && kill "$QUOTA_PID" 2>/dev/null || true
+  [ -n "$OLD_PID" ] && kill "$OLD_PID" 2>/dev/null || true
+  [ -n "$NEW_PID" ] && kill "$NEW_PID" 2>/dev/null || true
   wait 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -116,10 +127,49 @@ QUOTA_RC=$?
 
 cleanup
 trap - EXIT
+CORE_PID="" QUOTA_PID=""
 
 echo
 echo "############################################################"
-echo "# 4. Compose 文件静态校验"
+echo "# 4. 换机交接：旧机 :$OLD_PORT 与新机 :$NEW_PORT（独立数据目录）"
+echo "############################################################"
+mkdir -p "$WORK/old-data" "$WORK/new-data"
+if [ "$HAS_GUNICORN" -eq 1 ]; then
+  DATA_DIR="$WORK/old-data" BODY_QUOTA_BYTES=268435456 SEED_SAMPLES=0 \
+  UPLOAD_STALE_SECONDS=30 REAPER_INTERVAL_SECONDS=10 \
+  "$PY" -m gunicorn -w 1 -k gthread --threads 16 \
+    --bind "127.0.0.1:${OLD_PORT}" --access-logfile - --error-logfile "$OLD_LOG" \
+    app.wsgi:app &
+  OLD_PID=$!
+  DATA_DIR="$WORK/new-data" BODY_QUOTA_BYTES=268435456 SEED_SAMPLES=0 \
+  UPLOAD_STALE_SECONDS=30 REAPER_INTERVAL_SECONDS=10 \
+  "$PY" -m gunicorn -w 1 -k gthread --threads 16 \
+    --bind "127.0.0.1:${NEW_PORT}" --access-logfile - --error-logfile "$NEW_LOG" \
+    app.wsgi:app &
+  NEW_PID=$!
+else
+  DATA_DIR="$WORK/old-data" BODY_QUOTA_BYTES=268435456 SEED_SAMPLES=0 \
+  PORT="$OLD_PORT" "$PY" -m app.wsgi >"$OLD_LOG" 2>&1 &
+  OLD_PID=$!
+  DATA_DIR="$WORK/new-data" BODY_QUOTA_BYTES=268435456 SEED_SAMPLES=0 \
+  PORT="$NEW_PORT" "$PY" -m app.wsgi >"$NEW_LOG" 2>&1 &
+  NEW_PID=$!
+fi
+run_e2e wait --base "$OLD_BASE" --timeout 40 || { echo "旧机启动失败，日志:"; tail -50 "$OLD_LOG"; exit 1; }
+run_e2e wait --base "$NEW_BASE" --timeout 40 || { echo "新机启动失败，日志:"; tail -50 "$NEW_LOG"; exit 1; }
+
+echo
+echo "---------- 4a. 导出 → 导入接续 → 判重 / 抢先入账 / 重导幂等 ----------"
+run_e2e handoff --base "$OLD_BASE" --base2 "$NEW_BASE"
+HANDOFF_RC=$?
+
+cleanup
+trap - EXIT
+OLD_PID="" NEW_PID=""
+
+echo
+echo "############################################################"
+echo "# 5. Compose 文件静态校验"
 echo "############################################################"
 "$PY" - <<'PYCHECK'
 import sys
@@ -146,12 +196,13 @@ echo "  pytest        : $([ "$PYTEST_RC" -eq 0 ] && echo PASS || echo FAIL)"
 echo "  e2e core      : $([ "$CORE_RC" -eq 0 ] && echo PASS || echo FAIL)"
 echo "  e2e seedcheck : $([ "$SEED_RC" -eq 0 ] && echo PASS || echo FAIL)"
 echo "  e2e quota     : $([ "$QUOTA_RC" -eq 0 ] && echo PASS || echo FAIL)"
+echo "  e2e handoff   : $([ "$HANDOFF_RC" -eq 0 ] && echo PASS || echo FAIL)"
 echo "  compose yaml  : $([ "$YAML_RC" -eq 0 ] && echo PASS || echo FAIL)"
 echo "  临时工作目录  : $WORK"
 echo "############################################################"
 
 if [ "$PYTEST_RC" -eq 0 ] && [ "$CORE_RC" -eq 0 ] && [ "$SEED_RC" -eq 0 ] \
-   && [ "$QUOTA_RC" -eq 0 ] && [ "$YAML_RC" -eq 0 ]; then
+   && [ "$QUOTA_RC" -eq 0 ] && [ "$HANDOFF_RC" -eq 0 ] && [ "$YAML_RC" -eq 0 ]; then
   echo "ALL CHECKS PASSED"
   exit 0
 fi

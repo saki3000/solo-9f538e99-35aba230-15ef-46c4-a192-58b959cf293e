@@ -166,29 +166,40 @@
       const cStateBadge = c
         ? (c.state === "picked"
             ? `<span class="badge badge-muted">首份已取走 · 空间已释放</span>`
-            : `<span class="badge badge-ok">★ 首份核验通过 · 已归档</span>`)
+            : c.state === "continued"
+              ? `<span class="badge badge-muted">🔁 接续首份 · 视同已取走</span>`
+              : `<span class="badge badge-ok">★ 首份核验通过 · 已归档</span>`)
         : `<span class="badge badge-warn">组记录异常</span>`;
+      const cIcon = c ? (c.state === "continued" ? "🔁" : c.state === "picked" ? "📦" : "🗄️") : "";
+      const cStateLabel = c
+        ? (c.state === "continued" ? "已取走（接续）" : c.state === "picked" ? "已取走" : "可交付")
+        : "";
       const canonicalRow = c ? `
         <div class="record-row">
-          <div class="record-icon canonical">${c.state === "picked" ? "📦" : "🗄️"}</div>
+          <div class="record-icon canonical">${cIcon}</div>
           <div class="record-main">
             <div class="record-title">
               <span>${escapeHtml(c.size_human)} 转储</span>
-              <span class="badge ${c.state === "picked" ? "badge-muted" : "badge-ok"}">${c.state === "picked" ? "已取走" : "可交付"}</span>
+              <span class="badge ${c.state === "archived" ? "badge-ok" : "badge-muted"}">${cStateLabel}</span>
               <span class="mono" title="${escapeHtml(c.sha256)}">SHA-256 ${escapeHtml(shortSha(c.sha256))}</span>
             </div>
             <div class="record-meta">
               <span>编号 <span class="mono">${escapeHtml(c.id.slice(0, 12))}</span></span>
-              <span>核验归档于 ${fmtTime(c.archived_at || c.created_at)}</span>
+              ${c.state === "continued"
+                ? `<span>换机清单接续登记于 ${fmtTime(c.created_at)}</span>`
+                : `<span>核验归档于 ${fmtTime(c.archived_at || c.created_at)}</span>`}
               ${c.reporter ? `<span>上报人：${escapeHtml(c.reporter)}</span>` : ""}
               ${c.state === "picked" ? `<span class="picked-note">已于 ${fmtTime(c.picked_at)} 确认取走，载荷已删除并释放 ${escapeHtml(c.size_human)}</span>` : ""}
+              ${c.state === "continued" ? `<span class="picked-note">首份已在旧机交付，本机无载荷、不占正文容量；同组新上报照常核验并判重</span>` : ""}
             </div>
           </div>
           <div class="record-actions">
             ${c.state === "archived"
               ? `<a class="btn btn-sm btn-primary" href="${c.download_url}" download>⬇ 下载转储</a>
                  <button type="button" class="btn btn-sm btn-success" data-action="pickup" data-did="${c.id}" data-size="${c.size}">✓ 确认取走并释放空间</button>`
-              : `<span class="picked-note">该首份已交付取走</span>`}
+              : c.state === "continued"
+                ? `<span class="picked-note">接续记录 · 不提供正文下载</span>`
+                : `<span class="picked-note">该首份已交付取走</span>`}
           </div>
         </div>` : "";
       const dupRows = (g.duplicates || []).map((d) => `
@@ -655,6 +666,90 @@
       toast(`确认取走失败：${r.data?.message || r.status}`, "error", 6000);
       btn.disabled = false;
     }
+  });
+
+  // ------------------------------------------------------------- handoff
+  function handoffEntryLine(e) {
+    return `<code>${escapeHtml(e.service)}</code> / <strong>${escapeHtml(e.build)}</strong>` +
+      (e.sha256 ? ` · <span class="mono" title="${escapeHtml(e.sha256)}">SHA ${escapeHtml(shortSha(e.sha256))}</span>` : "") +
+      (e.size ? ` · ${humanBytes(e.size)}` : "");
+  }
+
+  function renderHandoffResult(d) {
+    const box = $("#handoff-result");
+    box.hidden = false;
+    const sections = [];
+    if (d.continued?.length) {
+      sections.push(`<div class="handoff-sec handoff-ok"><h3>✓ 已接续（${d.continued.length} 组，立即参与判重）</h3><ul>` +
+        d.continued.map((e) => `<li>${handoffEntryLine(e)}</li>`).join("") + "</ul></div>");
+    }
+    if (d.already?.length) {
+      sections.push(`<div class="handoff-sec handoff-muted"><h3>＝ 已存在，沿用本地记录（${d.already.length} 组，未新增）</h3><ul>` +
+        d.already.map((e) => `<li>${handoffEntryLine(e)} · 本地状态 ${escapeHtml(e.local_state || "")}</li>`).join("") + "</ul></div>");
+    }
+    if (d.conflicts?.length) {
+      sections.push(`<div class="handoff-sec handoff-warn"><h3>⚠ 摘要冲突，沿用本地记录（${d.conflicts.length} 组）</h3><ul>` +
+        d.conflicts.map((e) => `<li><code>${escapeHtml(e.service)}</code> / <strong>${escapeHtml(e.build)}</strong>` +
+          (e.local_sha256 ? ` · 本地 <span class="mono" title="${escapeHtml(e.local_sha256)}">${escapeHtml(shortSha(e.local_sha256))}</span>` +
+            ` ≠ 清单 <span class="mono" title="${escapeHtml(e.remote_sha256)}">${escapeHtml(shortSha(e.remote_sha256))}</span>` : ` · ${escapeHtml(e.message || "")}`) +
+          `</li>`).join("") + "</ul></div>");
+    }
+    if (d.failed?.length) {
+      sections.push(`<div class="handoff-sec handoff-danger"><h3>✗ 待重试（${d.failed.length} 组登记写入失败，重导同一清单可补齐）</h3><ul>` +
+        d.failed.map((e) => `<li>${handoffEntryLine(e)} · <span class="mono">${escapeHtml(e.message || e.error || "")}</span></li>`).join("") + "</ul></div>");
+    }
+    box.innerHTML = `<div class="handoff-summary">导入结果（按实际落库）：新接续 <b>${d.continued?.length || 0}</b> · 已存在 <b>${d.already?.length || 0}</b> · 冲突 <b>${d.conflicts?.length || 0}</b> · 待重试 <b>${d.failed?.length || 0}</b></div>` +
+      (sections.join("") || `<div class="handoff-sec handoff-muted">清单为空或没有需要处理的条目。</div>`);
+  }
+
+  function renderHandoffError(message) {
+    const box = $("#handoff-result");
+    box.hidden = false;
+    box.innerHTML = `<div class="handoff-sec handoff-danger"><h3>✗ 清单被整份退回（未写入任何记录）</h3><p>${escapeHtml(message)}</p></div>`;
+  }
+
+  $("#btn-export-handoff").addEventListener("click", async () => {
+    const r = await api("/api/handoff/export");
+    if (!r.ok) { toast(`导出失败：${r.data?.message || r.status}`, "error"); return; }
+    const text = JSON.stringify(r.data, null, 2);
+    const blob = new Blob([text], { type: "application/json" });
+    const a = document.createElement("a");
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    a.href = URL.createObjectURL(blob);
+    a.download = `handoff-manifest-${stamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    const n = r.data.entries?.length || 0;
+    toast(n ? `已导出 ${n} 条“已取走首份”清单` : "当前没有已取走的首份，导出的是空清单", n ? "success" : "warn");
+  });
+
+  $("#handoff-file").addEventListener("change", async (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    ev.target.value = "";
+    if (!file) return;
+    let manifest;
+    try {
+      manifest = JSON.parse(await file.text());
+    } catch (err) {
+      renderHandoffError(`文件不是合法 JSON：${err.message}`);
+      toast("清单文件不是合法 JSON，未导入", "error");
+      return;
+    }
+    const r = await api("/api/handoff/import", { method: "POST", body: manifest });
+    if (!r.ok) {
+      renderHandoffError(r.data?.message || `HTTP ${r.status}`);
+      toast(`清单被整份退回：${r.data?.message || r.status}`, "error", 6000);
+    } else {
+      renderHandoffResult(r.data);
+      const d = r.data;
+      const parts = [`新接续 ${d.continued.length}`, `已存在 ${d.already.length}`];
+      if (d.conflicts.length) parts.push(`冲突 ${d.conflicts.length}`);
+      if (d.failed.length) parts.push(`待重试 ${d.failed.length}`);
+      toast(`接续清单导入完成：${parts.join(" · ")}`, d.failed.length || d.conflicts.length ? "warn" : "success", 6000);
+    }
+    refreshAll();
   });
 
   // ------------------------------------------------------------- form wiring

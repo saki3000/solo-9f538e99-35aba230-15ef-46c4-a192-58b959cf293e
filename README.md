@@ -6,6 +6,7 @@
 - 网页支持**多个上报并行**：先报**总长度 + SHA-256**，再**分段发送**；每个任务可**暂停 / 继续 / 重试 / 断开**；
 - 按 `服务 + 构建号` 归档，只交付**核验通过的首份**；同组其余核验通过件登记为**重复**并在页面展示，载荷即弃；
 - 值班员**下载**并显式**确认取走**后删除载荷、释放档案空间（记录保留，作为重复判定依据）；
+- **换机交接**：旧机把“已取走的首份”导出为 JSON 清单（服务 / 构建号 / 原文件大小 / SHA-256），新机导入后这些组显示为**已取走（接续）**——不提供正文下载、不占正文容量，但**立即参与判重**，上报端重试发送旧机已交付的转储会被正常核验并判为重复；
 - 正文容量上限 `BODY_QUOTA_BYTES`，**归档实存与在途暂存共用额度**；分段写入即占额度，**断开 / 超时回收 / 校验失败**时归还未入档空间；
 - 额度不足可在**开传预检**或**接收分段途中**被退回；页面分开显示**实存字节**与**预留字节**及可用量；
 - 一份慢传停在半途时，其已收分段占用预留；另一服务的上报只要额度足够即可先核验入档。
@@ -82,6 +83,12 @@ gunicorn -w 1 -k gthread --threads 16 -b 127.0.0.1:8000 app.wsgi:app
    两个任务真正并发，竞争同一组首份名额——结束后一张“★ 已归档首份”，一张“重复件”。
 5. 归档区按组展示：首份卡有 **⬇ 下载转储** 与 **✓ 确认取走并释放空间**（二次确认；确认后载荷删除、实存额度下降、状态变“已取走”）；
    同组重复件以紫色行列出 SHA、大小、时间、上报人，标注“不交付”。页面每 3 秒自动刷新（可关），另有 15 秒心跳保活。
+6. **换机交接**面板：
+   - **⬇ 导出已取走清单（JSON）**：把本机所有“已取走的首份”（含先前接续进来的记录，支持链式换机）写成清单文件下载；
+   - **⬆ 导入接续清单…**：选择旧机清单文件导入。导入结果按实际落库分四组展示：**已接续**（新登记，立即参与判重）、
+     **已存在**（摘要一致，幂等跳过）、**冲突**（本地已有该组首份且摘要/大小不同，沿用本地记录）、
+     **待重试**（单条登记写库失败，重导同一清单即可补齐）；
+   - 清单格式有误时**整份退回**（400，不写任何记录）；导入期间新机照常收件、核验、判重。
 
 ## 4. 上传协议（HTTP API）
 
@@ -100,10 +107,36 @@ gunicorn -w 1 -k gthread --threads 16 -b 127.0.0.1:8000 app.wsgi:app
 | `POST /api/uploads/{id}/complete` | 拼装 → 校验长度与 SHA-256 → 抢占组首份；`200 {result:"archived"|"duplicate", dump, quota}`；缺段 `409 chunks_missing`；哈希不符 `422 verify_failed`（暂存释放） |
 | `POST /api/uploads/{id}/pause` / `/resume` / `/heartbeat` | 暂停 / 继续 / 心跳 |
 | `POST /api/uploads/{id}/abort` | 主动断开，删除暂存、归还额度（幂等） |
-| `GET /api/dumps/{id}/download` | 仅 `state=archived` 的首份可下载；响应头带 `X-SHA256`；重复件 `409`，已取走 `410` |
-| `POST /api/dumps/{id}/pickup` | 确认取走：删除载荷、`state=picked`、释放实存（幂等） |
+| `GET /api/dumps/{id}/download` | 仅 `state=archived` 的首份可下载；响应头带 `X-SHA256`；重复件 `409`，已取走 `410`，接续记录 `410 continued_no_payload` |
+| `POST /api/dumps/{id}/pickup` | 确认取走：删除载荷、`state=picked`、释放实存（幂等；接续记录幂等返回不改账） |
+| `GET /api/handoff/export` | 导出“已取走的首份”（`picked` + `continued` 的各组首份）JSON 清单，带 `Content-Disposition: attachment` |
+| `POST /api/handoff/import` | 导入接续清单：格式有误 `400 manifest_invalid` 整份退回；否则逐条登记，`200 {result, continued, already, conflicts, failed, quota}` |
 
 错误体统一为 `{"error": <code>, "message": ..., ...额外字段}`；额度错误额外平铺 `quota` 与 `details`（含 `stage:"init"|"chunk"`、`seq`、`incoming_bytes`、上限等），方便值班页与脚本判断。
+
+### 换机交接清单（handoff manifest）
+
+```json
+{
+  "format": "crash-dump-archive-handoff",
+  "version": 1,
+  "exported_at": 1796411600.12,
+  "entry_count": 2,
+  "entries": [
+    {"service": "pay-gateway", "build": "v2.1.0-rc3", "size": 131072,
+     "sha256": "1b9727c6…", "dump_id": "…", "state": "picked", "picked_at": 1796400000.0}
+  ]
+}
+```
+
+- 必需字段：`entries[].service / build / size / sha256`（`dump_id / state / picked_at` 为溯源附加字段，导入时忽略）；格式校验任何一项不符即**整份退回**，一字不写。
+- 导入逐条登记，每条一个事务（与上报“首份抢占”共用 `INSERT … ON CONFLICT DO NOTHING` 组槽位原语）：
+  - 组不存在 → 写入 `state=continued` 记录并占住组槽位：**显示为已取走、不提供下载（410）、不计入实存额度，同组后续上报照常核验并判重**；
+  - 组已存在且摘要+大小一致 → `already`（幂等，不新增记录；已接续条目再导也走这里）；
+  - 组已存在但摘要/大小不同 → `conflicts`（沿用本地记录，页面提示冲突）；
+  - 单条写库失败 → `failed`（不影响其他条目；响应按实际落库列出，`result:"partial"`），**重导同一清单可补齐**。
+- 同组的核验通过上报与导入条目**谁先入账谁为准**：导入先则上报判重复，上报先则导入条目按摘要记“已存在/冲突”。
+- 清单不含载荷、不签名不加密，请经可信渠道传递（见“待完成 / 已知限制”）。
 
 ### 存储布局
 
@@ -127,6 +160,8 @@ used          = stored + reserved
 available     = limit - used
 ```
 
+> `continued`（换机接续）与 `picked`、`duplicate` 记录一样**不计入** `stored_bytes`：接续记录本机无载荷，自然不占正文容量。
+
 - **开传准入**：`stored + reserved + 本次声明 size <= limit`，否则 `413`（“开传退回”）。
   这样一份明显装不下的报告在报备阶段就被拒绝。
 - **逐段复核**：每段写入前校验 `stored + reserved(含本会话已收) + 本段长度 <= limit`，否则 `413` 且该段不落盘（“接收途中退回”）；
@@ -143,12 +178,12 @@ available     = limit - used
 
 ## 6. 测试与实测
 
-### 自动化测试（15 项，全部通过）
+### 自动化测试（36 项，全部通过）
 
 ```bash
 pip install -r requirements-dev.txt
 python -m pytest tests/ -q
-# 15 passed
+# 36 passed
 ```
 
 `tests/test_archive.py` 用 Flask test client + 临时目录 + 小额度账本，覆盖：
@@ -157,6 +192,14 @@ python -m pytest tests/ -q
 **断开归还暂存**、**100KB 额度下跨服务优先入档 + seq6 途中 413 + 取走 B 后 A 重试入档 + 开传再拒**、
 SHA-256 不符释放、缺段完成拒绝、reaper 超时回收、超大段、取走后再报仍重复、种子幂等。
 
+`tests/test_handoff.py` 用**两个独立数据目录**（旧机 / 新机两个 Flask 实例）覆盖换机交接：
+导出只含已取走首份且字段齐全；导入后接续组显示已取走、下载 410、实存为 0、同组重报判重、新组照常入档；
+**同组抢先入账两个方向**（导入先 → 在途上报判重复；上报先 → 导入按摘要记已存在/冲突且本地首份仍可下载）；
+**第二组写库失败**（用 SQLite 触发器制造真实 DB 写错误）→ 响应按实际落库列出已接续/待重试、失败组无残留、
+已接续组立即判重，解除故障后**重导补齐**且不新增记录；
+**格式有误整份退回**（11 种坏清单 + 一条合法一条非法混合，账本均为空）；导入循环与正常上报并发互不影响；
+清单 JSON 落盘往返后导入结果一致。
+
 ### 一键端到端核对（真实 gunicorn + HTTP）
 
 ```bash
@@ -164,12 +207,13 @@ bash scripts/verify.sh /path/to/venv/bin/python
 ```
 
 脚本会：跑 pytest → 播种并在 `127.0.0.1:8011` 起 256MiB 服务跑 `scripts/e2e_check.py core`（同组交错 + 半途断开）
-与 `seedcheck` → 在 `:8012` 起 `BODY_QUOTA_BYTES=100000` 服务跑 `quota` 场景 → 校验 compose YAML。
+与 `seedcheck` → 在 `:8012` 起 `BODY_QUOTA_BYTES=100000` 服务跑 `quota` 场景 →
+在 `:8013` / `:8014` 起**两台独立数据目录**的服务跑 `handoff` 换机交接场景 → 校验 compose YAML。
 
-本次交付前在构建沙箱中的实测结果（Python 3.11.2 + Flask 3.1.3 + gunicorn 27，venv）：
+本次交付前在构建沙箱中的实测结果（Python 3.11.2 + Flask 3.1.3 + gunicorn 23，venv）：
 
 ```
-pytest        : PASS  (15 passed in ~0.5s)
+pytest        : PASS  (36 passed in ~1s)
 e2e core      : PASS  (核心场景 16/16)
                 - 同组交错：两份 300KiB 等长异内容、10 段 Barrier 并发；
                   A=duplicate / B=archived；canonical SHA 与赢家一致；下载 300000 字节逐位一致；重复件 409
@@ -182,6 +226,14 @@ e2e quota     : PASS  (16/16)
                 - A 续发 seq5 后占用 100k 接受；seq6 收到 413 quota_exceeded(stage=chunk, seq=6, used=100000)
                 - A 保留 60k；取走 B → stored=0；重试 seq6/seq7 → A 归档 stored=80k
                 - 200k 新声明开传即 413(stage=init)
+e2e handoff   : PASS  (17/17，旧机 :8013 / 新机 :8014 各自独立数据目录)
+                - 旧机归档 3 组、取走 2 组：导出清单恰含 2 条已取走首份（未取走的不在内），
+                  服务/构建号/大小/SHA-256 与旧机一致
+                - 新机导入：2 组接续，显示已取走，实存=0，下载 410 continued_no_payload
+                - 向接续组重报：核验通过判 duplicate，实存仍 0
+                - 抢先入账：导入先 → 在途上报判重复且首份为接续记录；
+                  上报先 → 导入条目记冲突、本地首份仍可下载；同摘要记已存在
+                - 重导同一清单：2 条均“已存在”无新增；坏清单 400 账本不变；新机再导出含接续组
 compose yaml  : PASS
 ```
 
@@ -217,10 +269,11 @@ compose yaml  : PASS
 │       ├── styles.css
 │       ├── app.js            # 并行上传状态机 + 归档渲染 + 轮询/心跳
 │       └── sha256.js          # 纯 JS SHA-256 兜底
-├── tests/test_archive.py      # 15 项集成测试
+├── tests/test_archive.py      # 16 项集成测试（上传/额度/判重/取走/回收/播种）
+├── tests/test_handoff.py      # 20 项换机交接测试（两个独立数据目录）
 └── scripts/
-    ├── e2e_check.py           # 真实 HTTP 演练：wait/core/quota/seedcheck/all（纯标准库）
-    └── verify.sh              # 一键核对（pytest + 双服务 e2e + compose 校验）
+    ├── e2e_check.py           # 真实 HTTP 演练：wait/core/quota/seedcheck/handoff/all（纯标准库）
+    └── verify.sh              # 一键核对（pytest + 双服务 e2e + 双机交接 e2e + compose 校验）
 ```
 
 ## 8. 待完成 / 已知限制
@@ -229,7 +282,13 @@ compose yaml  : PASS
   因此 `docker compose up --build` 未在本机实际执行；已完成的替代验证：Compose YAML 结构与关键配置解析通过、
   Dockerfile 所用依赖与入口命令均已用同款 gunicorn/Flask 在本机真实跑通，`docker-entrypoint.sh` 语法与播种链路已验证。
   在装有 Docker 的环境执行 `docker compose up --build` 即可做最终容器验收。
-- 未做真实浏览器（Chrome/Firefox）手工点验；jsdom 覆盖了脚本主链路，Web Crypto 与纯 JS 哈希均有向量/协议验证。
+- 未做真实浏览器（Chrome/Firefox）手工点验；jsdom 覆盖了脚本主链路，Web Crypto 与纯 JS 哈希均有向量/协议验证；
+  交接面板做了元素 ID / 协议字段静态核对与真实 HTTP 级演练。
+- 交接清单**不含签名/加密**：格式校验只保证结构合法，无法鉴别清单来源是否可信；生产环境请经可信渠道传递清单，
+  必要时在网关层加鉴权或给清单加签名（导入端再验签）。
+- 交接清单只覆盖“已取走的首份”；仍 `archived` 未取走的载荷需靠复制数据目录/卷搬迁（本功能不搬载荷）。
+- “第二组写失败”在测试中以 SQLite 触发器制造真实写库错误验证；现网其他失败形态（磁盘满、锁超时）
+  走同一异常路径，但未在真实故障环境下注入演练。
 - 当前为**单容器单 worker**（gthread 16 线程）+ 本地卷；额度锁为进程内锁 + SQLite 事务。
   若未来多副本水平扩展，需要把数据目录换成共享卷/对象存储并把配额账本迁到带行锁的集中存储。
 - 暂存会话的客户端“断线”主要靠显式 abort、页面心跳 + 服务端超时回收兜底；极端情况下（进程被 kill -9）

@@ -342,6 +342,33 @@ code {
 }
 .picked-note { font-size: 12px; color: #64748b; }
 
+/* ------------------------------------------------------------- handoff */
+.handoff-panel { border-left: 4px solid var(--accent); }
+.handoff-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.handoff-import-label { cursor: pointer; margin: 0; }
+.handoff-result { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
+.handoff-summary {
+  font-size: 13px; color: var(--ink-soft);
+  background: var(--panel-2); border: 1px solid var(--line);
+  border-radius: 9px; padding: 9px 12px;
+}
+.handoff-summary b { color: var(--ink); font-variant-numeric: tabular-nums; }
+.handoff-sec {
+  border: 1px solid var(--line); border-radius: 10px;
+  padding: 10px 14px; font-size: 12.5px;
+}
+.handoff-sec h3 { font-size: 13px; margin-bottom: 6px; }
+.handoff-sec ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; }
+.handoff-sec p { margin: 4px 0 0; }
+.handoff-ok { background: #f4fdf9; border-color: #a7f3d0; }
+.handoff-ok h3 { color: #065f46; }
+.handoff-muted { background: var(--panel-2); }
+.handoff-muted h3 { color: var(--ink-soft); }
+.handoff-warn { background: var(--reserved-soft); border-color: #fde68a; }
+.handoff-warn h3 { color: #92400e; }
+.handoff-danger { background: var(--danger-soft); border-color: #fecaca; }
+.handoff-danger h3 { color: #991b1b; }
+
 /* ------------------------------------------------------------- toast */
 .toast-stack { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 10px; z-index: 50; max-width: min(420px, calc(100vw - 36px)); }
 .toast {

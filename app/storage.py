@@ -1,4 +1,4 @@
-"""归档账本与配额核算。
+"""归档账本与配额核算，含换机交接（handoff）清单导出/导入。
 
 配额模型（与需求逐条对应）：
 
@@ -11,10 +11,20 @@
 
 开传（init）时用“当前实存 + 当前预留 + 本次声明总长度”做准入预检，超上限直接退回；
 接收分段时逐段按真实占用复核，因此并发慢传导致超额时可以在接收途中退回。
+
+换机交接（handoff）：
+
+* 导出：把本机“已取走的首份”（``picked``，含再链式导出的 ``continued``）写成 JSON 清单，
+  每条记录服务、构建号、原文件大小与 SHA-256。
+* 导入：清单格式有误整份退回（一字不写）；格式合法后逐条登记——
+  组不存在则写入 ``continued`` 记录并抢占组槽位（立即参与判重、不占容量、不提供下载）；
+  组已存在则以本地首份为准，摘要一致记“已存在”（幂等，不新增记录），不一致记“冲突”；
+  单条登记写库失败不波及其他条目，按实际落库结果列入“待重试”，重导可补齐。
 """
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import shutil
@@ -28,10 +38,17 @@ from typing import Any
 from .catalog import service_label
 from .config import Settings
 
+logger = logging.getLogger("archive.storage")
+
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 ACTIVE_STATUSES = ("active", "paused")
 TERMINAL_STATUSES = ("archived", "duplicate", "failed", "aborted")
+
+# 换机交接清单格式标识与版本
+HANDOFF_FORMAT = "crash-dump-archive-handoff"
+HANDOFF_VERSION = 1
 
 
 class ApiError(Exception):
@@ -75,6 +92,88 @@ def human_bytes(num: int) -> str:
     return f"{num} B"
 
 
+def validate_handoff_manifest(manifest: Any) -> list[dict[str, Any]]:
+    """校验换机清单格式；任何一项不符即整份退回（ApiError 400，调用方一字不写）。
+
+    返回清洗后的条目列表（仅保留 service/build/size/sha256，去除完全重复的条目）。
+    """
+    if not isinstance(manifest, dict):
+        raise ApiError(400, "manifest_invalid", "清单必须是 JSON 对象")
+    fmt = manifest.get("format", HANDOFF_FORMAT)
+    if fmt != HANDOFF_FORMAT:
+        raise ApiError(
+            400,
+            "manifest_invalid",
+            f"无法识别的清单格式标识: {fmt!r}（期望 {HANDOFF_FORMAT!r}）",
+        )
+    version = manifest.get("version", HANDOFF_VERSION)
+    if (
+        not isinstance(version, int)
+        or isinstance(version, bool)
+        or version != HANDOFF_VERSION
+    ):
+        raise ApiError(
+            400,
+            "manifest_invalid",
+            f"不支持的清单版本: {version!r}（当前支持 {HANDOFF_VERSION}）",
+        )
+    entries = manifest.get("entries")
+    if not isinstance(entries, list):
+        raise ApiError(400, "manifest_invalid", "清单缺少 entries 数组")
+
+    cleaned: list[dict[str, Any]] = []
+    seen: dict[tuple[str, str], dict[str, Any]] = {}
+    for i, item in enumerate(entries):
+        tag = f"entries[{i}]"
+        if not isinstance(item, dict):
+            raise ApiError(400, "manifest_invalid", f"{tag} 必须是对象")
+        service = item.get("service")
+        build = item.get("build")
+        for field, value in (("service", service), ("build", build)):
+            if (
+                not isinstance(value, str)
+                or not SLUG_RE.match(value)
+                or value in {".", ".."}
+            ):
+                raise ApiError(
+                    400,
+                    "manifest_invalid",
+                    f"{tag}.{field} 非法: {value!r}"
+                    "（字母数字开头，可含 . _ -，最长 64）",
+                )
+        size = item.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+            raise ApiError(
+                400, "manifest_invalid", f"{tag}.size 必须是正整数: {size!r}"
+            )
+        sha256 = item.get("sha256")
+        if not isinstance(sha256, str) or not SHA256_RE.fullmatch(sha256):
+            raise ApiError(
+                400,
+                "manifest_invalid",
+                f"{tag}.sha256 必须是 64 位小写十六进制: {sha256!r}",
+            )
+        key = (service, build)
+        prev = seen.get(key)
+        if prev is not None:
+            if prev["sha256"] != sha256 or prev["size"] != size:
+                raise ApiError(
+                    400,
+                    "manifest_invalid",
+                    f"清单内同组条目摘要互相矛盾: {service}/{build}",
+                )
+            continue  # 完全相同的重复条目：去重，按一条处理
+        record = {
+            "service": service,
+            "build": build,
+            "size": size,
+            "sha256": sha256,
+        }
+        seen[key] = record
+        cleaned.append(record)
+    return cleaned
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS uploads (
     id              TEXT PRIMARY KEY,
@@ -112,7 +211,7 @@ CREATE TABLE IF NOT EXISTS dumps (
     build         TEXT NOT NULL,
     size          INTEGER NOT NULL,
     sha256        TEXT NOT NULL,
-    state         TEXT NOT NULL,              -- archived | duplicate | picked
+    state         TEXT NOT NULL,              -- archived | duplicate | picked | continued
     reporter      TEXT,
     note          TEXT,
     created_at    REAL NOT NULL,               -- 核验完成时间
@@ -756,6 +855,10 @@ class Storage:
             if row["state"] == "picked":
                 return {"dump": self._dump_dict(row), "quota": self._quota_locked(),
                         "idempotent": True}
+            if row["state"] == "continued":
+                # 接续记录本机无载荷，视同已取走：幂等返回，不改账
+                return {"dump": self._dump_dict(row), "quota": self._quota_locked(),
+                        "idempotent": True}
             path = self.archive_path(row["service"], row["build"], did)
             if path.exists():
                 path.unlink()
@@ -783,6 +886,12 @@ class Storage:
                     "dump_already_picked",
                     "该首份转储已被值班员取走，档案空间已释放",
                 )
+            if row["state"] == "continued":
+                raise ApiError(
+                    410,
+                    "continued_no_payload",
+                    "该记录为换机清单接续登记：首份已在旧机交付，本机无载荷，不提供下载",
+                )
             path = self.archive_path(row["service"], row["build"], did)
             if not path.exists():
                 raise ApiError(500, "payload_missing", "账本显示归档但载荷文件缺失")
@@ -807,7 +916,11 @@ class Storage:
                     (d for d in dump_dicts if d["id"] == canonical_id), None
                 )
                 duplicates = [d for d in dump_dicts if d["state"] == "duplicate"]
-                picked = canonical is not None and canonical["state"] == "picked"
+                # 接续（continued）记录视同已取走展示：旧机已交付，本机无载荷
+                picked = canonical is not None and canonical["state"] in (
+                    "picked",
+                    "continued",
+                )
                 groups.append(
                     {
                         "service": g["service"],
@@ -822,6 +935,184 @@ class Storage:
                     }
                 )
             return {"quota": self._quota_locked(), "groups": groups}
+
+    # ---------------------------------------------------------------- handoff
+    def export_handoff(self) -> dict[str, Any]:
+        """导出“已取走的首份”清单（picked；continued 一并导出以支持链式换机）。
+
+        每条只登记 服务 / 构建号 / 原文件大小 / SHA-256（另附溯源字段），不含载荷。
+        """
+        with self._lock:
+            rows = self.db.execute(
+                """
+                SELECT d.* FROM dumps d
+                JOIN groups g ON g.canonical_dump_id = d.id
+                WHERE d.state IN ('picked', 'continued')
+                ORDER BY d.service ASC, d.build ASC
+                """
+            ).fetchall()
+            entries = [
+                {
+                    "service": r["service"],
+                    "build": r["build"],
+                    "size": r["size"],
+                    "sha256": r["sha256"],
+                    "dump_id": r["id"],
+                    "state": r["state"],
+                    "picked_at": r["picked_at"],
+                }
+                for r in rows
+            ]
+            return {
+                "format": HANDOFF_FORMAT,
+                "version": HANDOFF_VERSION,
+                "exported_at": time.time(),
+                "entry_count": len(entries),
+                "entries": entries,
+            }
+
+    def import_handoff(self, manifest: Any) -> dict[str, Any]:
+        """导入接续清单。
+
+        * 格式有误 → ``ApiError(400, manifest_invalid)``，整份退回，一字不写；
+        * 格式合法后逐条登记，单条写库失败不波及其他条目；
+        * 返回按实际落库结果分桶：continued / already / conflicts / failed。
+        """
+        entries = validate_handoff_manifest(manifest)
+        continued: list[dict[str, Any]] = []
+        already: list[dict[str, Any]] = []
+        conflicts: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        for entry in entries:
+            try:
+                kind, info = self._register_handoff_entry(entry)
+            except Exception as exc:  # noqa: BLE001 - 单条失败须按实际落库结果上报
+                logger.exception(
+                    "接续登记写库失败: %s/%s", entry["service"], entry["build"]
+                )
+                failed.append(
+                    {
+                        "service": entry["service"],
+                        "build": entry["build"],
+                        "sha256": entry["sha256"],
+                        "size": entry["size"],
+                        "error": "write_failed",
+                        "message": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+                continue
+            bucket = {
+                "continued": continued,
+                "already": already,
+                "conflict": conflicts,
+            }[kind]
+            bucket.append(info)
+        return {
+            "result": "partial" if failed else "ok",
+            "continued": continued,
+            "already": already,
+            "conflicts": conflicts,
+            "failed": failed,
+            "quota": self.quota(),
+        }
+
+    def _register_handoff_entry(
+        self, entry: dict[str, Any]
+    ) -> tuple[str, dict[str, Any]]:
+        """登记单条清单条目（自带事务）。
+
+        与同组核验通过的上报共用同一个“组槽位抢占”原语
+        （``INSERT ... ON CONFLICT DO NOTHING``）：谁先入账谁就是首份。
+        """
+        service = entry["service"]
+        build = entry["build"]
+        dump_id = uuid.uuid4().hex
+        now = time.time()
+        with self._lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.db.execute(
+                    """
+                    INSERT INTO groups (service, build, canonical_dump_id, claimed_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(service, build) DO NOTHING
+                    """,
+                    (service, build, dump_id, now),
+                )
+                won = cur.rowcount == 1
+                if won:
+                    self.db.execute(
+                        """
+                        INSERT INTO dumps (
+                            id, service, build, size, sha256, state, reporter, note,
+                            created_at, picked_at
+                        ) VALUES (?, ?, ?, ?, ?, 'continued', NULL, ?, ?, ?)
+                        """,
+                        (
+                            dump_id,
+                            service,
+                            build,
+                            entry["size"],
+                            entry["sha256"],
+                            "换机接续登记：首份已在旧机交付，本机无载荷",
+                            now,
+                            now,
+                        ),
+                    )
+                self.db.execute("COMMIT")
+            except Exception:
+                try:
+                    self.db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+
+            if won:
+                return "continued", {
+                    "service": service,
+                    "build": build,
+                    "dump_id": dump_id,
+                    "sha256": entry["sha256"],
+                    "size": entry["size"],
+                }
+
+            # 组已存在（本机核验首份或先前接续）：以本地记录为准，比对摘要
+            row = self.db.execute(
+                """
+                SELECT d.* FROM dumps d
+                JOIN groups g ON g.canonical_dump_id = d.id
+                WHERE g.service = ? AND g.build = ?
+                """,
+                (service, build),
+            ).fetchone()
+            if row is None:
+                return "conflict", {
+                    "service": service,
+                    "build": build,
+                    "error": "canonical_missing",
+                    "message": "组槽位存在但首份记录缺失，未覆盖，保持本地账本",
+                }
+            base = {
+                "service": service,
+                "build": build,
+                "dump_id": row["id"],
+                "local_state": row["state"],
+            }
+            if row["sha256"] == entry["sha256"] and row["size"] == entry["size"]:
+                # 同一首份：幂等跳过，不新增记录
+                return "already", {
+                    **base,
+                    "sha256": row["sha256"],
+                    "size": row["size"],
+                }
+            return "conflict", {
+                **base,
+                "local_sha256": row["sha256"],
+                "local_size": row["size"],
+                "remote_sha256": entry["sha256"],
+                "remote_size": entry["size"],
+                "message": "本地已有该组首份且摘要/大小不一致，沿用本地记录",
+            }
 
     # ----------------------------------------------------------------- reaper
     def reap_stale(self, now: float | None = None, stale_seconds: int | None = None) -> int:

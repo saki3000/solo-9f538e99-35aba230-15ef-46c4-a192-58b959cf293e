@@ -221,6 +221,26 @@ def create_app(settings: Settings | None = None) -> Flask:
     def api_dump_pickup(did: str):
         return jsonify(storage.pickup_dump(did))
 
+    # ---------------------------------------------------------------- handoff
+    @app.get("/api/handoff/export")
+    def api_handoff_export():
+        """导出“已取走的首份”JSON 清单（服务/构建号/原文件大小/SHA-256）。"""
+        manifest = storage.export_handoff()
+        resp = jsonify(manifest)
+        resp.headers["Content-Disposition"] = (
+            f"attachment; filename=handoff-manifest-{int(manifest['exported_at'])}.json"
+        )
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.post("/api/handoff/import")
+    def api_handoff_import():
+        """导入接续清单：格式有误整份退回（400）；逐条登记结果见响应分桶。"""
+        body = request.get_json(silent=True)
+        if body is None:
+            raise ApiError(400, "bad_json", "请求体必须是 JSON 清单对象")
+        return jsonify(storage.import_handoff(body))
+
     @app.get("/api/dumps/<did>")
     def api_dump_detail(did: str):
         row = storage._get_dump_row(did)  # noqa: SLF001

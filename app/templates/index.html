@@ -65,6 +65,21 @@
       </div>
     </section>
 
+    <!-- 换机交接 -->
+    <section class="panel handoff-panel" aria-label="换机交接">
+      <div class="panel-head">
+        <h2>换机交接（接续清单）</h2>
+        <span class="muted">旧机导出“已取走的首份”清单 → 新机导入接续：接续组显示为已取走、不提供下载、不占正文容量，但立即参与判重</span>
+      </div>
+      <div class="handoff-actions">
+        <button id="btn-export-handoff" class="btn btn-primary" type="button">⬇ 导出已取走清单（JSON）</button>
+        <label class="btn btn-accent handoff-import-label" for="handoff-file">⬆ 导入接续清单…</label>
+        <input id="handoff-file" type="file" accept="application/json,.json" hidden>
+        <span class="muted">清单仅含 服务 / 构建号 / 原文件大小 / SHA-256，不含转储正文</span>
+      </div>
+      <div id="handoff-result" class="handoff-result" hidden></div>
+    </section>
+
     <div class="two-col">
       <!-- 上传表单 -->
       <section class="panel upload-panel" aria-label="新建上报">
@@ -186,7 +201,7 @@
 
     <footer class="footer">
       <p>崩溃转储归档台 · Flask + SQLite + Docker Compose · 只交付每个服务/构建的首份核验通过转储</p>
-      <p class="muted">API：<code>/api/services</code> · <code>/api/quota</code> · <code>/api/archive</code> · <code>/healthz</code></p>
+      <p class="muted">API：<code>/api/services</code> · <code>/api/quota</code> · <code>/api/archive</code> · <code>/api/handoff/export</code> · <code>/api/handoff/import</code> · <code>/healthz</code></p>
     </footer>
   </main>
 
